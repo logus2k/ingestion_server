@@ -3,6 +3,11 @@
 # It is complete and useful on its own: any script, CI job or agent can drive it
 # over its API. The Patron block and the agent_runtime node are clients of that
 # same API, not privileged paths into it.
+# The project's own name: without it Compose names the project after this folder, "compose", the same as nine other
+# services' compose/ folders - each `up` called the others orphans, and `down` or --remove-orphans here would have
+# removed them (2026-12-01)
+name: ingestion_server
+
 services:
   ingestion-server:
     build:
