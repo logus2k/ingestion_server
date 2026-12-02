@@ -8,5 +8,8 @@ pydantic==2.11.9
 # report) — its doc_item grouping, heading flattening and prov bboxes are what
 # the ancestry rebuild is calibrated to, so drifting the version silently
 # re-chunks every corpus.
-docling==2.102.1
+# 2.155.0 since 2026-12-02 (2.102.1 before): compared on 12 documents of Cortex's
+# corpora before the switch; the image installs base-requirements.lock, where
+# every package is pinned, and every corpus is ingested again after a change here.
+docling==2.155.0
 docling-core>=2.0

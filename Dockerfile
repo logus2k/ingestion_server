@@ -10,13 +10,15 @@
 #                            the actual embedding runs in embeddings-server, so
 #                            the 4.3GB of weights are not needed here.
 # Base: the image that already carries the heavy, slow-moving half — docling
-# 2.102.1, torch, and the headless-opencv fix — built from Dockerfile.base
+# 2.155.0 (2.102.1 until 2026-12-02), torch, and the headless-opencv fix — built from Dockerfile.base
 # (every package pinned: base-requirements.lock). Build it first:
-#   docker build -f Dockerfile.base -t ingestion-server-base:docling2.102.1-torch2.13.0 .
+#   docker build -f Dockerfile.base -t ingestion-server-base:docling2.155.0-torch2.13.0 .
 #
 # Reinstalling those from scratch re-downloads torch for no reason. Only the
 # service's own deps are added on top.
-ARG BASE_IMAGE=ingestion-server-base:docling2.102.1-torch2.13.0
+# (the default names the base the service RUNS on: left at the old one while the new docling was already running, the
+# next `docker compose up --build` would have gone back to 2.102.1 without a word - 2026-12-02)
+ARG BASE_IMAGE=ingestion-server-base:docling2.155.0-torch2.13.0
 FROM ${BASE_IMAGE}
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
