@@ -140,6 +140,14 @@ def _wrap_decode_config() -> None:
     dpb._make_docling_parse_decode_config = make
 
 
+def _table_options():
+    """Docling's table reading with DOCLING_TABLE_MODE ("accurate", docling's own default, or "fast"). The setting was
+    read and logged and never passed on (Cortex's register #773). Measured 2026-12-02 on 21 tables: fast read 6 worse."""
+    from docling.datamodel.pipeline_options import TableFormerMode, TableStructureOptions
+    mode = TableFormerMode.FAST if DOCLING_TABLE_MODE.strip().lower() == 'fast' else TableFormerMode.ACCURATE
+    return TableStructureOptions(mode=mode)
+
+
 def _ensure_loaded() -> None:
     """Lazy-init Docling converter. Idempotent. Chunkers are built on
     demand by _get_chunker(max_tokens)."""
@@ -169,6 +177,10 @@ def _ensure_loaded() -> None:
     artifacts_root = DOCLING_ARTIFACTS_ROOT
     pdf_opts = PdfPipelineOptions(
         do_ocr=DOCLING_OCR,
+        # each page's own text lines kept with the result: page_geometry puts table cells and paragraphs' pieces
+        # where they stand on the page
+        generate_parsed_pages=True,
+        table_structure_options=_table_options(),
         artifacts_path=artifacts_root if os.path.isdir(artifacts_root) else None,
         # Generate the actual cropped image bytes for every PictureItem so
         # the captioner can send them to the vision LLM. Off by default in
@@ -255,6 +267,8 @@ def _get_ocr_converter():
         pdf_opts = PdfPipelineOptions(
             do_ocr=True,
             artifacts_path=root,
+            generate_parsed_pages=True,           # (as the main converter: page_geometry)
+            table_structure_options=_table_options(),
             # the whole page, not only its bitmaps: the retry also serves PDFs whose text layer is unreadable (fonts with
             # no Unicode map extract as glyph numbers), and by default docling keeps that layer where it exists
             ocr_options=RapidOcrOptions(force_full_page_ocr=True, backend='torch'),   # torch: the engine installed (and on the GPU)
@@ -432,6 +446,7 @@ def scan_pdf(
     try:
         result = _converter.convert(abs_path)
         doc = result.document  # DoclingDocument
+        read_pages = result.pages          # the pages of the conversion `doc` comes from (the OCR retry's, below)
         _repair_pair_decoding(doc, rel_path)
 
         # Self-healing OCR fallback: scanned/image PDFs extract to near-empty text
@@ -467,9 +482,10 @@ def scan_pdf(
                 logger.info('scan_pdf: near-empty or unreadable extraction (%d chars, %d without lines repeated on most '
                             'pages, %d pages, letters %.0f%%, misdecoded %d) for %s -> retrying with OCR', len(_txt), _body,
                             _pages, 100 * _letters, _misdecoded, rel_path)
-                ocr_doc = _get_ocr_converter().convert(abs_path).document
+                ocr_result = _get_ocr_converter().convert(abs_path)
+                ocr_doc = ocr_result.document
                 if _damaged:
-                    doc, ocr_used = ocr_doc, True
+                    doc, ocr_used, read_pages = ocr_doc, True, ocr_result.pages
                 else:                       # only short: the OCR must find text the layer lacks
                     try:
                         _ocr_chars = len(''.join((ocr_doc.export_to_markdown() or '').split()))
@@ -477,7 +493,7 @@ def scan_pdf(
                         _ocr_chars = 0
                     _layer_chars = len(''.join(_txt.split()))
                     if _ocr_chars >= _OCR_SHORT_GAIN * _layer_chars:
-                        doc, ocr_used = ocr_doc, True
+                        doc, ocr_used, read_pages = ocr_doc, True, ocr_result.pages
                     else:
                         logger.info('scan_pdf: kept the text layer of %s: short but sound, and the OCR found no more '
                                     'text (%d characters vs %d)', rel_path, _ocr_chars, _layer_chars)
@@ -523,6 +539,14 @@ def scan_pdf(
     # parent/child links from positional cues (a heading immediately
     # followed by another heading is a container of the next one), and
     # the section_path computation below uses that map.
+    # what the page's own lines say about where text stands: paragraphs' pieces and table cells docling read out of
+    # place (page_geometry). Before anything reads the document's text.
+    from . import page_geometry
+    _lines = page_geometry.page_lines(read_pages)
+    _words = page_geometry.page_words(read_pages)
+    page_geometry.text_in_reading_order(doc, {**_lines, **_words})
+    page_geometry.cells_in_their_columns(doc, _lines)
+    page_geometry.words_back_in_their_tables(doc, _words)
     _drop_sideways_headings(doc)
     if not slides:
         _columns_under_their_heads(doc)
@@ -600,9 +624,11 @@ def scan_pdf(
         page_no = None
         text_bboxes_per_page: dict[int, list[tuple[float, float, float, float]]] = {}
         picture_bboxes_per_page: dict[int, list[tuple[float, float, float, float]]] = {}
+        said: dict[tuple, dict] = {}        # (page, box) -> what stands in that box (_region_words)
         first_page_seen: int | None = None
         for item in (raw.meta.doc_items or []):
             is_picture = getattr(item, 'label', None) == DocItemLabel.PICTURE
+            words = None if is_picture else _region_words(item, doc)
             for p in (getattr(item, 'prov', None) or []):
                 p_page = getattr(p, 'page_no', None)
                 bb = getattr(p, 'bbox', None)
@@ -617,6 +643,9 @@ def scan_pdf(
                     picture_bboxes_per_page.setdefault(page_int, []).append(tup)
                 else:
                     text_bboxes_per_page.setdefault(page_int, []).append(tup)
+                    if words:
+                        said[(page_int, tup)] = {k: ([c for c in v if c[0] == page_int] if k == 'cells' else v)
+                                                 for k, v in words.items()}
                 if first_page_seen is None:
                     first_page_seen = page_int
         if text_bboxes_per_page or picture_bboxes_per_page:
@@ -648,6 +677,8 @@ def scan_pdf(
                     regions.append({
                         'page_no': p_page,
                         'bbox': [tb[0], tb[1], tb[2], tb[3]],
+                        **{k: ([c[1:] for c in v] if k == 'cells' else v)
+                           for k, v in said.get((p_page, tb), {}).items() if v},
                     })
                 for pb in (picture_bboxes_per_page.get(p_page) or []):
                     regions.append({
@@ -815,6 +846,7 @@ def scan_pdf(
         for i, c in enumerate(chunks):
             c.chunk_index = i
 
+    _cells_in_table_regions(doc, chunks)
     logger.info(
         'pdf scan: %s -> %d chunks across %d pages (toc_dropped=%d, ratio=%.2f, captions=%d)',
         rel_path, len(chunks), page_count, n_toc_dropped, TOC_FILTER_RATIO,
@@ -982,7 +1014,7 @@ def _slide_passage(page: int, page_headings, lines: list[tuple[str, list[float] 
     text = (' > '.join(heads) + '\n\n' if heads else '') + '\n'.join(t for t, _ in lines)
     if len(text) > _MAX_CHUNK_CHARS or not lines:
         return None
-    regions = [{'page_no': page, 'bbox': b} for _, b in lines if b]
+    regions = [{'page_no': page, 'bbox': b, 'text': ' '.join(t.split())} for t, b in lines if b]
     return MdChunk(
         doc_path=rel_path, chunk_index=0, section_path=' > '.join(_slide_chain(page_headings, page, None)) or '(root)',
         text=text, token_count=tokenizer.count_tokens(text), page_no=page, bbox=regions[0]['bbox'] if regions else None,
@@ -1376,7 +1408,7 @@ def _with_slide_layout(doc, chunks: list[MdChunk], page_headings, tokenizer, rel
             passage = _slide_passage(page, page_headings, [(t, b) for t, b in part if t], tokenizer, rel_path,
                                      heads=_slide_chain(page_headings, page, None))
             if passage:
-                passage.regions = [{'page_no': page, 'bbox': b} for _, b in part if b] or passage.regions
+                passage.regions = [{'page_no': page, 'bbox': b, 'text': ' '.join(t.split())} for t, b in part if b] or passage.regions
                 made_here.append(passage)
         if not text_lines and page_headings.get(page):
             heads = ' > '.join(page_headings[page])  # a slide with its title only: a passage with its title
@@ -1701,6 +1733,54 @@ def _section_depth(text: str) -> int | None:
     """
     m = _SECTION_NUM_RE.match(text or '')
     return len(m.group(1).split('.')) if m else None
+
+
+def _region_words(item, doc) -> dict | None:
+    """What stands in an item's box, kept with the passage's region so that a citation can be narrowed to the box a
+    sentence rests on where the page has no text to find it in (a scanned PDF, read by OCR: the whole passage's boxes
+    were painted for each of 19 citations - Cortex's register #764): {'text': the item's own text}, and for a table
+    {'cells': [(page, x0, y0, x1, y1, text), ...]}, each cell's box in the page's PDF space (origin bottom-left), as
+    the regions' boxes are. None for an item with nothing to say."""
+    data = getattr(item, 'data', None)
+    cells = getattr(data, 'table_cells', None)
+    if cells is not None:
+        prov = next(iter(getattr(item, 'prov', None) or []), None)
+        size = getattr(doc.pages.get(getattr(prov, 'page_no', None)), 'size', None)
+        out = []
+        seen = set()
+        for c in cells:
+            text = ' '.join((c.text or '').split())
+            if not text or c.bbox is None or size is None or id(c) in seen:
+                continue
+            seen.add(id(c))
+            b = c.bbox.to_bottom_left_origin(size.height)
+            out.append((int(prov.page_no), round(float(b.l), 1), round(float(b.b), 1), round(float(b.r), 1), round(float(b.t), 1), text))
+        return {'cells': out} if out else None
+    text = ' '.join((getattr(item, 'text', '') or '').split())
+    return {'text': text} if text else None
+
+
+def _cells_in_table_regions(doc, chunks: list[MdChunk]) -> None:
+    """A region that is a table's box gets the table's cells ('cells': [x0, y0, x1, y1, text]) when it has none. The
+    passages made from a slide's boxes (_slide_passage: every landscape PDF is read as slides) carry a table as one
+    line of text with one box, so a scanned card's citations still painted its whole table (Cortex's register #764,
+    2026-12-02: 18 citations of "Cartão Argumentário_Descoberto Bancário Autorizado", one box each, all the same)."""
+    tables: dict[int, list[tuple[tuple[float, ...], list]]] = {}
+    for table in getattr(doc, 'tables', None) or []:
+        words = _region_words(table, doc)
+        for p in getattr(table, 'prov', None) or []:
+            if words and p.bbox is not None:
+                tables.setdefault(int(p.page_no), []).append(
+                    (tuple(float(v) for v in p.bbox.as_tuple()), [list(c[1:]) for c in words['cells'] if c[0] == int(p.page_no)]))
+    for chunk in chunks:
+        for region in chunk.regions or []:
+            box = region.get('bbox')
+            if region.get('cells') or not box or len(box) != 4:
+                continue
+            for tbox, cells in tables.get(int(region.get('page_no') or 0), []):
+                if cells and all(abs(float(a) - b) <= 1.0 for a, b in zip(box, tbox)):
+                    region['cells'] = cells
+                    break
 
 
 def _first_prov(item) -> tuple[int | None, list[float] | None]:

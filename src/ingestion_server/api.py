@@ -77,9 +77,18 @@ async def _shutdown() -> None:
     await bus.aclose()
 
 
+def _docling_version() -> str:
+    """The installed docling's version, read from its package data (docling itself is not imported for it)."""
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return version("docling")
+    except PackageNotFoundError:
+        return ""
+
+
 @app.get("/v1/healthz", tags=["ops"])
 async def healthz() -> dict:
-    return {"status": "ok", "service": "ingestion_server",
+    return {"status": "ok", "service": "ingestion_server", "docling": _docling_version(),
             "arcadedb": settings.arcadedb_url, "embed": settings.embed_url,
             "llm": settings.agent_server_url,
             "layers": [l.name for l in list_layers()]}
