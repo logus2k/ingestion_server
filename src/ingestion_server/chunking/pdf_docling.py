@@ -109,20 +109,31 @@ _chunkers: dict[tuple, object] = {}
 # function without such a parameter, and in its own worker thread ("Stage-preprocess": a context variable set here is
 # not seen there, measured 2026-10-09): _ensure_loaded wraps the function once to read this module's value, and
 # _CONVERT_LOCK runs one conversion at a time, so a conversion never sees another's value.
+# With docling 2.155.0 / docling-parse 7.28.0 (2026-12-02) the value still reaches the parser's settings (docling builds
+# them in the calling thread now) but the parser no longer reads it: its word cells were the same at 0.01, 0.33, 3.0 and
+# 50 (84 on a page where docling-parse 6.2.0 gave 84 at 0.33 and 25 at 3.0). It splits words by itself as well as 0.2
+# did before: word pieces that match their line's words 1.0000 on the Acto CTT deck (6.2.0: 0.8808 at 0.33, 0.9982 at
+# 0.2), 1.0000 on a form (0.8898, 0.9880). The setting is kept for the callers that send it and for a parser that reads
+# it again; it changes nothing today.
 _WORD_SPACE_FACTOR: list[float | None] = [None]
 _CONVERT_LOCK = threading.Lock()
 
 
 def _wrap_decode_config() -> None:
     from docling.backend import docling_parse_backend as dpb
-    original = dpb._make_docling_parse_decode_config
+    # a private function of docling's: a version without it must not stop every conversion (the factor is then
+    # docling's own, said once in the log)
+    original = getattr(dpb, '_make_docling_parse_decode_config', None)
+    if original is None:
+        logger.warning('docling has no _make_docling_parse_decode_config: word_space_factor is not applied')
+        return
     if getattr(original, '_ingestion_wrapped', False):
         return
 
     def make(*args, **kwargs):
         config = original(*args, **kwargs)
         factor = _WORD_SPACE_FACTOR[0]
-        if factor is not None:
+        if factor is not None and hasattr(config, 'word_space_width_factor_for_merge'):
             config.word_space_width_factor_for_merge = factor
         return config
     make._ingestion_wrapped = True
@@ -227,28 +238,51 @@ def _get_ocr_converter():
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import PdfPipelineOptions
     from docling.document_converter import DocumentConverter, PdfFormatOption
-    # NB: do NOT pin artifacts_path here — the on-disk cache holds the layout
-    # models but NOT the RapidOCR weights, so pinning it makes OCR fail with a
-    # missing-model error. Leaving it unset lets Docling resolve RapidOCR (and
-    # the layout models, already in the HF cache) from their default locations —
-    # the config proven to work in the standalone OCR test.
+    # NB: artifacts_path is pinned ONLY when the mounted folder holds the RapidOCR weights (its RapidOcr/ folder, 4
+    # files, 31 MB: "docling-tools models download rapidocr --rapidocr-backend-lang torch:ch -o <folder>"). Pinned
+    # without them, OCR fails with a missing-model error. Unset, Docling resolves RapidOCR and the layout and table
+    # models from their default locations: measured 2026-12-02, the first OCR retry after each start of the container
+    # then DOWNLOADED them (RapidOCR's three files from modelscope.cn into site-packages, docling-layout-heron and
+    # docling-models from Hugging Face into ~/.cache: 506 MB, about a minute), and failed on a machine without network.
+    # With the folder there, the retry reads everything from the mount and needs no network.
+    # A RapidOcr/ folder is not proof of the files: docling 2.102.1's download wrote others (PP-OCRv4, in subfolders)
+    # than 2.155.0 reads (PP-OCRv6, four files side by side), and each docling names its own. So the pinned pipeline
+    # is built here, at once (docling reads the models then, not at the first page): when docling says files are
+    # missing, the retry is built unpinned, as it always was, and the log names them.
     from docling.datamodel.pipeline_options import RapidOcrOptions
-    pdf_opts = PdfPipelineOptions(
-        do_ocr=True,
-        # the whole page, not only its bitmaps: the retry also serves PDFs whose text layer is unreadable (fonts with
-        # no Unicode map extract as glyph numbers), and by default docling keeps that layer where it exists
-        ocr_options=RapidOcrOptions(force_full_page_ocr=True, backend='torch'),   # torch: the engine installed (and on the GPU)
-        generate_picture_images=ENABLE_DOC_DESCRIPTIONS,
-        # the retry reads the page itself, small print included: at 1.0 (72 dpi) a form's footer address was not read
-        # at all (2026-10-15); 2.0 reads it
-        images_scale=_OCR_IMAGES_SCALE,
-    )
-    _ocr_converter = DocumentConverter(
-        allowed_formats=[InputFormat.PDF, InputFormat.DOCX,
-                         InputFormat.PPTX, InputFormat.HTML],
-        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_opts)},
-    )
-    logger.info('Docling OCR-fallback converter loaded (do_ocr=True)')
+
+    def build(root: str | None):
+        pdf_opts = PdfPipelineOptions(
+            do_ocr=True,
+            artifacts_path=root,
+            # the whole page, not only its bitmaps: the retry also serves PDFs whose text layer is unreadable (fonts with
+            # no Unicode map extract as glyph numbers), and by default docling keeps that layer where it exists
+            ocr_options=RapidOcrOptions(force_full_page_ocr=True, backend='torch'),   # torch: the engine installed (and on the GPU)
+            generate_picture_images=ENABLE_DOC_DESCRIPTIONS,
+            # the retry reads the page itself, small print included: at 1.0 (72 dpi) a form's footer address was not read
+            # at all (2026-10-15); 2.0 reads it
+            images_scale=_OCR_IMAGES_SCALE,
+        )
+        return DocumentConverter(
+            allowed_formats=[InputFormat.PDF, InputFormat.DOCX,
+                             InputFormat.PPTX, InputFormat.HTML],
+            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_opts)},
+        )
+
+    ocr_root = DOCLING_ARTIFACTS_ROOT if os.path.isdir(os.path.join(DOCLING_ARTIFACTS_ROOT, 'RapidOcr')) else None
+    converter = build(ocr_root)
+    if ocr_root:
+        try:
+            converter.initialize_pipeline(InputFormat.PDF)
+        except FileNotFoundError as e:
+            logger.warning('OCR retry: %s does not hold the models this docling reads (%s); they are taken from '
+                           "docling's default locations instead (downloaded when missing)", ocr_root,
+                           ' '.join(str(e).split())[:600])
+            ocr_root = None
+            converter = build(None)
+    _ocr_converter = converter
+    logger.info('Docling OCR-fallback converter loaded (do_ocr=True, models from %s)',
+                ocr_root or "docling's default locations")
     return _ocr_converter
 
 
@@ -269,7 +303,11 @@ def _get_chunker(max_tokens: int, tables: str | None = None):
     # restart for the tokenizer config files even though the full model
     # is on disk.
     bge_m3_local = BGE_M3_LOCAL
-    options = {'serializer_provider': _named_row_triplets()}
+    # omit_header_on_overflow: a table too long for one passage is cut as text, as it was. Since docling-core 2.109 the
+    # chunker otherwise takes any table text for Markdown and "splits it by columns": the triples, one line with no
+    # column bars, came out of that wrapped in "| - |" and "| ... |" lines (measured 2026-12-02 on the first 12 pages of
+    # Finastra's ISO 8583 guide: 22 of its 91 passages, none with this option; the Payments API guide: 6 of 19).
+    options = {'serializer_provider': _named_row_triplets(), 'omit_header_on_overflow': True}
     if tables == 'markdown':
         from docling_core.transforms.chunker.hierarchical_chunker import ChunkingDocSerializer, ChunkingSerializerProvider
         from docling_core.transforms.serializer.markdown import MarkdownTableSerializer
@@ -485,7 +523,9 @@ def scan_pdf(
     # parent/child links from positional cues (a heading immediately
     # followed by another heading is a container of the next one), and
     # the section_path computation below uses that map.
+    _drop_sideways_headings(doc)
     if not slides:
+        _columns_under_their_heads(doc)
         _drop_running_headers(doc)
     _name_table_columns(doc)
     heading_ancestors = _build_heading_hierarchy(doc)
@@ -1200,6 +1240,68 @@ def _heads_over_their_items(boxes: list[tuple[str, list[float]]], order: list[in
     return out
 
 
+def _columns_under_their_heads(doc) -> int:
+    """A page's column titles that Docling read one after another, before the columns, put back over their own columns
+    - in the document itself, before anything is chunked, so every passage is under its own title. Docling 2.155.0's
+    reading order reads two titles standing side by side as a row ("Super DP", "DP XL"), then the first column, then
+    the second: every passage of BOTH columns then sat under the second title (measured 2026-12-02 on a savings
+    leaflet: Super DP's rates, "Taxa de remuneração 1,60%", under the section "DP XL"; Docling 2.102.1 read each title
+    and then its column). The same rule as a slide's (_heads_over_their_items), over the page's top-level items - a
+    list counts as one item, with the box around its bullets: only a run of headings each with items of its own under
+    it is touched; headings one under another (a title and its sub-heading) are left as they are. A presentation's
+    slides get the rule from their own passages (_with_slide_layout). Returns how many pages were put in order."""
+    from docling_core.types.doc import DocItemLabel
+
+    kids = list(getattr(getattr(doc, 'body', None), 'children', None) or [])
+    if not kids:
+        return 0
+    entries: list[tuple[int | None, list[float] | None, bool]] = []      # (page, box, is a heading) per top-level item
+    for ref in kids:
+        try:
+            item = ref.resolve(doc)
+        except Exception:  # noqa: BLE001 - an item that cannot be read keeps its place
+            entries.append((None, None, False))
+            continue
+        page, box = _first_prov(item)
+        if page is None:                              # a group (a list): the box around its items on their first page
+            for child in (getattr(item, 'children', None) or []):
+                try:
+                    c_page, c_box = _first_prov(child.resolve(doc))
+                except Exception:  # noqa: BLE001
+                    continue
+                if c_page is None or c_box is None:
+                    continue
+                if page is None:
+                    page, box = c_page, list(c_box)
+                elif c_page == page:
+                    box = [min(box[0], c_box[0], box[2], c_box[2]), min(box[1], c_box[1], box[3], c_box[3]),
+                           max(box[0], c_box[0], box[2], c_box[2]), max(box[1], c_box[1], box[3], c_box[3])]
+        furniture = str(getattr(getattr(item, 'content_layer', None), 'value', '')) == 'furniture'
+        is_head = (not furniture and getattr(item, 'label', None) in (DocItemLabel.SECTION_HEADER, DocItemLabel.TITLE)
+                   and bool((getattr(item, 'text', '') or '').strip()))
+        entries.append((page, box, is_head))
+    changed = 0
+    start = 0
+    while start < len(kids):
+        page = entries[start][0]
+        end = start + 1
+        while end < len(kids) and entries[end][0] == page:
+            end += 1
+        run = range(start, end)
+        if page is not None and all(entries[k][1] for k in run) and sum(entries[k][2] for k in run) >= 2:
+            boxes = [('', entries[k][1]) for k in run]
+            order = _heads_over_their_items(boxes, list(range(len(boxes))), {k - start for k in run if entries[k][2]})
+            if order != list(range(len(boxes))):
+                kids[start:end] = [kids[start + k] for k in order]
+                entries[start:end] = [entries[start + k] for k in order]
+                changed += 1
+        start = end
+    if changed:
+        doc.body.children = kids
+        logger.info('column titles put over their columns: %d page(s)', changed)
+    return changed
+
+
 def _slide_lines(boxes: list[tuple[str, list[float]]], order: list[int]) -> list[tuple[str, list[float] | None]]:
     """The boxes in `order`, one a line, a number box joined to the box after it ("03 Tipos de conflitos de
     interesses"); each box keeps its region."""
@@ -1655,6 +1757,38 @@ def _drop_running_headers(doc) -> int:
                 n += 1
     if n:
         logger.info('running headers dropped as headings: %d', n)
+    return n
+
+
+SIDEWAYS = 3.0             # a heading's box this many times taller than wide is text written up the page's margin
+SIDEWAYS_CHARS = 4         # ... when it has at least this many characters (a one-letter heading is tall too)
+
+
+def _drop_sideways_headings(doc) -> int:
+    """A text written sideways in a page's margin (a form's code up its left edge: "BCTTGCC00330") that Docling reads
+    as a section heading: made furniture, so the chunker and the heading rebuild skip it. Docling 2.102.1 did not read
+    such text at all; 2.155.0 reads it, as the page's FIRST heading - all capitals and followed by the form's title, so
+    the rebuild made it the parent of every section (measured 2026-12-02 on a 6-page form: 27 of its 36 passages under
+    "BCTTGCC00330 > ...", and one roll-up of the whole form, 15,588 characters in three passages of 180 regions).
+    Sideways: its box at least SIDEWAYS times taller than wide, with SIDEWAYS_CHARS characters or more. Returns how
+    many headings were dropped."""
+    from docling_core.types.doc import ContentLayer
+    n = 0
+    for item, _ in doc.iterate_items():
+        label = str(getattr(item, 'label', '')).lower()
+        text = (getattr(item, 'text', '') or '').strip()
+        if len(text) < SIDEWAYS_CHARS or not ('header' in label or 'title' in label):
+            continue
+        p = next(iter(getattr(item, 'prov', None) or []), None)
+        b = getattr(p, 'bbox', None) if p is not None else None
+        if b is None:
+            continue
+        width, height = abs(b.r - b.l), abs(b.t - b.b)
+        if width > 0 and height >= SIDEWAYS * width:
+            item.content_layer = ContentLayer.FURNITURE
+            n += 1
+    if n:
+        logger.info('sideways headings dropped as headings: %d', n)
     return n
 
 
