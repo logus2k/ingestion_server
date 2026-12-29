@@ -159,6 +159,10 @@ class Pipeline(BaseModel):
     # (e.g. "Deep Learning" as both a technique and a field), so this is opt-in
     # per pipeline where dual-typing is judged noise rather than signal.
     merge_cross_type: bool = False
+    # False: the passages are stored without vectors (no `embedding`, `sidx`, `swt`) and the embeddings service is not
+    # asked for them - the caller writes its own (Cortex's second dense model, kbase/vectors.py). Layers that embed
+    # entities (`derived`) still do.
+    vectors: bool = True
 
     def validate_semantics(self) -> list[str]:
         """Cross-field rules the schema can't express. Human-aimed strings;

@@ -196,9 +196,9 @@ class Engine:
 
         # ── embed ─────────────────────────────────────────────────────
         t0 = time.time()
-        dense, sparse = await emb.embed_batched([c.text for c in chunks],
-                                                dense=True, sparse=True)
-        if len(dense) != len(chunks) or len(sparse) != len(chunks):
+        dense, sparse = (await emb.embed_batched([c.text for c in chunks], dense=True, sparse=True)
+                         if run.pipeline.vectors else ([], []))
+        if run.pipeline.vectors and (len(dense) != len(chunks) or len(sparse) != len(chunks)):
             raise _Suspend(f"embed returned {len(dense)} dense / {len(sparse)} sparse "
                            f"for {len(chunks)} chunks", fatal=True)
         report.layers.append(LayerReport(
@@ -301,9 +301,9 @@ class Engine:
                 "page_no": int(c.page_no) if c.page_no is not None else None,
                 "regions_json": json.dumps(c.regions or [], ensure_ascii=False),
                 "cite_hex": hexid,
-                "embedding": [float(x) for x in dense[i]],
-                "sidx": [int(x) for x in (sparse[i].get("indices") or [])],
-                "swt": [float(x) for x in (sparse[i].get("weights") or [])],
+                **({"embedding": [float(x) for x in dense[i]],
+                    "sidx": [int(x) for x in (sparse[i].get("indices") or [])],
+                    "swt": [float(x) for x in (sparse[i].get("weights") or [])]} if pipeline.vectors else {}),
             }
             row.update(chunk_props.get(c.index, {}))
             rows.append(row)
