@@ -57,6 +57,31 @@ def page_lines(pages, cells: str = 'textline_cells') -> dict[int, list[Line]]:
     return out
 
 
+def page_type(pages) -> dict[int, list[tuple[float, float, float, float, str, float]]]:
+    """Each page's text lines with the type they are set in: (left, top, right, bottom, font, height), y down from the
+    page's top as page_lines - the font's name as the PDF gives it ("/AAAAAA+Roboto-Bold") and the line's own height,
+    which is the size of its type (a heading's BOX is the layout model's and too coarse to tell 11 pt from 12 pt)."""
+    out: dict[int, list[tuple[float, float, float, float, str, float]]] = {}
+    for page in pages or []:
+        parsed = getattr(page, 'parsed_page', None)
+        size = getattr(page, 'size', None)
+        if parsed is None or size is None:
+            continue
+        lines = []
+        for cell in getattr(parsed, 'textline_cells', None) or []:
+            rect = getattr(cell, 'rect', None)
+            if not (getattr(cell, 'text', '') or '').strip() or rect is None:
+                continue
+            try:
+                box = rect.to_bounding_box().to_top_left_origin(size.height)
+            except Exception:  # noqa: BLE001 - a cell without a usable box is not a line of the page
+                continue
+            lines.append((float(box.l), float(box.t), float(box.r), float(box.b),
+                          str(getattr(cell, 'font_name', '') or ''), abs(float(box.b) - float(box.t))))
+        out[int(page.page_no)] = lines
+    return out
+
+
 def page_words(pages) -> dict[int, list[Line]]:
     """Each page's words with their boxes (as page_lines); a page the parser gives no words for is left out."""
     return {page: words for page, words in page_lines(pages, 'word_cells').items() if words}

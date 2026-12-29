@@ -553,7 +553,7 @@ def scan_pdf(
         _drop_running_headers(doc)
         _titles_read_as_page_headers(doc)
     _name_table_columns(doc)
-    heading_ancestors = _build_heading_hierarchy(doc)
+    heading_ancestors = _build_heading_hierarchy(doc, None if slides else _heading_type(doc, page_geometry.page_type(read_pages)))
     # A presentation: each page is a slide and its headings are its own; the
     # rebuild above would make one slide's heading the parent of the slides
     # after it ("a heading followed by a heading is a container" crosses pages)
@@ -2273,7 +2273,49 @@ class _Ancestry(dict):
         return self[heading]
 
 
-def _build_heading_hierarchy(doc) -> _Ancestry:
+def _heading_type(doc, lines: dict) -> dict[str, tuple[str, float]]:
+    """The type each heading is set in - {the heading item's self_ref: (font, size)} - read from the page's own text
+    lines (page_geometry.page_type): the line that covers most of the heading's box. A heading with no such line (a
+    scanned page) is left out."""
+    out: dict[str, tuple[str, float]] = {}
+    for item, _depth in doc.iterate_items():
+        label = str(getattr(item, 'label', '')).lower()
+        ref = getattr(item, 'self_ref', None)
+        if not ref or not ('header' in label or 'title' in label):
+            continue
+        page, box = _first_prov(item)
+        height = getattr(getattr((getattr(doc, 'pages', None) or {}).get(page), 'size', None), 'height', None)
+        if page is None or box is None or not height:
+            continue
+        left, right = min(box[0], box[2]), max(box[0], box[2])
+        top, bottom = height - max(box[1], box[3]), height - min(box[1], box[3])      # y down, as the lines'
+        best = None
+        for l, t, r, b, font, size in lines.get(int(page), []):
+            if not (top - 1.0 <= (t + b) / 2 <= bottom + 1.0) or size <= 0:
+                continue
+            shared = min(right, r) - max(left, l)
+            if shared > 0 and (best is None or shared > best[0]):
+                best = (shared, font.split('+')[-1].lstrip('/'), round(size, 1))
+        if best:
+            out[ref] = (best[1], best[2])
+    return out
+
+
+def _stronger_type(a: tuple[str, float], b: tuple[str, float]) -> bool:
+    """Type `a` is set above type `b`: larger by more than half a point, or of that size and heavier."""
+    def weight(font: str) -> float:
+        name = font.lower()
+        for word, w in (('black', 4.0), ('heavy', 4.0), ('semibold', 2.5), ('demibold', 2.5), ('demi', 2.5),
+                        ('bold', 3.0), ('medium', 2.0), ('light', 0.5), ('thin', 0.5)):
+            if word in name:
+                return w
+        return 1.0
+    if abs(a[1] - b[1]) > 0.5:
+        return a[1] > b[1]
+    return weight(a[0]) > weight(b[0])
+
+
+def _build_heading_hierarchy(doc, types: dict[str, tuple[str, float]] | None = None) -> _Ancestry:
     """Reconstruct heading ancestry from positional cues.
 
     Docling's PDF backend assigns the same `level` to every section_header
@@ -2307,6 +2349,7 @@ def _build_heading_hierarchy(doc) -> _Ancestry:
     queries that actually matter (cert + role lookups).
     """
     items = []
+    rows: list[tuple] = []                      # (page, top, bottom) of each item, y up
     refs: list[str | None] = []
     labels: list[str] = []
     for item, _depth in doc.iterate_items():
@@ -2317,23 +2360,53 @@ def _build_heading_hierarchy(doc) -> _Ancestry:
         refs.append(getattr(item, 'self_ref', None))
         # Geometry (page, y_top), for the two-column fallback below. y is
         # bottom-left origin, so a LARGER y_top is HIGHER on the page.
-        page = y_top = None
+        page = y_top = y_bottom = None
         for p in (getattr(item, 'prov', None) or []):
             bb = getattr(p, 'bbox', None)
             pg = getattr(p, 'page_no', None)
             if bb is not None and pg is not None:
                 try:
-                    page, y_top = int(pg), float(bb.as_tuple()[3])
+                    page, y_top, y_bottom = int(pg), float(bb.as_tuple()[3]), float(bb.as_tuple()[1])
                 except Exception:
                     pass
                 break
         items.append((is_h, text, page, y_top))
+        rows.append((page, y_top, y_bottom))
 
     # Containers: heading positions whose next item is also a heading.
     container_positions = set()
     for i, (is_h, _t, _pg, _yt) in enumerate(items):
         if is_h and i + 1 < len(items) and items[i + 1][0]:
             container_positions.add(i)
+
+    # ... and, with the type each heading is set in (`types`, _heading_type), a heading set ABOVE the next one - larger
+    # or heavier - with nothing between them but what stands on its own line: a company's title, its dates at the
+    # right end of the line, then the role's title (a CV, Cortex register #937, 2026-12-29: "Banco CTT · Portugal" in
+    # bold 12.3 pt, "2026 - Present", "Head of AI Development" in medium 11.1 pt - no company was its roles' parent,
+    # and every role sat under whatever came before). The type is the PDF's own; a heading's box is too coarse (two
+    # rules by box height broke bank forms and an architecture guideline the same day). A form's label with its value
+    # beside it and the next label under it is no parent: the two labels are set alike.
+    by_type: set[int] = set()
+
+    def _on_its_line(i: int, j: int) -> bool:
+        (pg, top, bottom), (opg, otop, obottom) = rows[i], rows[j]
+        if None in (pg, top, bottom, opg, otop, obottom) or pg != opg:
+            return False
+        top, bottom, otop, obottom = max(top, bottom), min(top, bottom), max(otop, obottom), min(otop, obottom)
+        return min(top, otop) - max(bottom, obottom) >= 0.5 * min(top - bottom, otop - obottom) > 0
+
+    def _type(i: int):
+        return (types or {}).get(refs[i]) if refs[i] else None
+
+    for i, (is_h, _t, _pg, _yt) in enumerate(items):
+        if not types or not is_h or i in container_positions or not _type(i):
+            continue
+        j = i + 1
+        while j < len(items) and not items[j][0] and _on_its_line(i, j):
+            j += 1
+        if j > i + 1 and j < len(items) and items[j][0] and _type(j) and _stronger_type(_type(i), _type(j)):
+            container_positions.add(i)
+            by_type.add(i)
 
     # Pre-compute each container's range end: the next heading that is either
     # another container, an all-uppercase section marker, or a SIBLING by
@@ -2345,6 +2418,9 @@ def _build_heading_hierarchy(doc) -> _Ancestry:
             if not is_h:
                 continue
             if j in container_positions or text.isupper():
+                return j
+            # (a parent found by its type ends where a heading set like it, or above it, begins: its sibling)
+            if i in by_type and _type(j) and not _stronger_type(_type(i), _type(j)):
                 return j
             # A heading numbered at the same depth (or shallower) is a sibling,
             # not a child, so the container's range stops here. Without this, a
@@ -2423,6 +2499,20 @@ def _build_heading_hierarchy(doc) -> _Ancestry:
             out[text] = [best[1]]
             if refs[k]:
                 out.by_ref[refs[k]] = [best[1]]
+    # A heading under a parent found by its type is also under what that parent is under ("PROFESSIONAL EXPERIENCE >
+    # Banco CTT · Portugal > Head of AI Development"): the parent's own ancestry came only now, from the fallback.
+    for i, (is_h, text, _pg, _yt) in enumerate(items):
+        if not is_h or not text or not refs[i]:
+            continue
+        inside = [c for c in sorted(by_type) if c < i < container_range[c] and items[c][1] != text]
+        if not inside:
+            continue
+        above = (out.by_ref.get(refs[inside[0]]) if refs[inside[0]] else None) or []
+        mine = out.by_ref.get(refs[i]) or []
+        more = [a for a in above if a not in mine and a != text]
+        if more:
+            out[text] = more + mine
+            out.by_ref[refs[i]] = more + mine
     return out
 
 
