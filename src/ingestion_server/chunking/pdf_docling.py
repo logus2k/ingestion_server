@@ -2166,7 +2166,11 @@ def _heading_only_chunks(doc, page_headings: dict[int, list[str]], chunks: list[
         if getattr(item, 'label', None) in (DocItemLabel.SECTION_HEADER, DocItemLabel.TITLE):
             page, bbox = _first_prov(item)
             if page is not None and bbox is not None:
-                boxes.setdefault((page, _plain_heading(getattr(item, 'text', ''))), {'page_no': page, 'bbox': bbox})
+                # with its words, as every other region (_region_words): a box without them cannot be told from its
+                # neighbours when a citation is narrowed to the box its sentence rests on
+                said_here = ' '.join((getattr(item, 'text', '') or '').split())
+                boxes.setdefault((page, _plain_heading(getattr(item, 'text', ''))),
+                                 {'page_no': page, 'bbox': bbox, **({'text': said_here} if said_here else {})})
     out: list[MdChunk] = []
     # what the chunks' TEXT already says (a heading inside a passage's text is searchable already)
     said: dict[int, str] = {}
@@ -2238,7 +2242,7 @@ def _picture_text_chunks(doc, page_headings: dict[int, list[str]], covered: set[
             token_count=tokenizer.count_tokens(text),
             page_no=page,
             bbox=bbox,
-            regions=[{'page_no': page, 'bbox': bbox}] if (page and bbox) else None,
+            regions=[{'page_no': page, 'bbox': bbox, 'text': ' '.join(text.split())}] if (page and bbox) else None,   # the words read inside it
             section_level=None,
             kind='text',
             caption_for=None,
