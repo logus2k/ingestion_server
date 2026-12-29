@@ -551,6 +551,7 @@ def scan_pdf(
     if not slides:
         _columns_under_their_heads(doc)
         _drop_running_headers(doc)
+        _titles_read_as_page_headers(doc)
     _name_table_columns(doc)
     heading_ancestors = _build_heading_hierarchy(doc)
     # A presentation: each page is a slide and its headings are its own; the
@@ -1228,12 +1229,18 @@ def _transcribe(preset: str, jpeg: bytes) -> str | None:
     return content.strip() or None
 
 
-def _heads_over_their_items(boxes: list[tuple[str, list[float]]], order: list[int], heads: set[int]) -> list[int]:
+def _heads_over_their_items(boxes: list[tuple[str, list[float]]], order: list[int], heads: set[int],
+                            containers: bool = False) -> list[int]:
     """`order` with each run of headings read one after another (a row of column titles read across: "Reais | Potenciais
     | Presumidos", then their texts) given their own boxes: after each heading, the boxes that stand under it - across
     its width, below it, above the next heading under it - in their order. A box under two headings of the run (a line
     across the columns) is no one's and keeps its place; a run where some heading has no box under it is left as it is.
-    Cortex register #466, 2026-11-18: three column titles over their three texts were read as a row, then the texts."""
+    Cortex register #466, 2026-11-18: three column titles over their three texts were read as a row, then the texts.
+    containers (a page of a document, not a slide): the headings that open the run with nothing under them and stand
+    ABOVE the next one are the columns' own section title ("CERTIFICATIONS", then "AI, Machine Learning, Data" and
+    "Architecture, Cloud, Engineering" side by side) - they keep their place and the rest of the run is put in order.
+    Before, the title's having no box of its own left the whole run as Docling read it (a CV, Cortex register #937,
+    2026-12-29: the right column's certificates filed under the left column's second title)."""
     def edges(k):                                       # (left, top, right, bottom), y up (PDF space)
         b = boxes[k][1]
         return min(b[0], b[2]), max(b[1], b[3]), max(b[0], b[2]), min(b[1], b[3])
@@ -1258,6 +1265,9 @@ def _heads_over_their_items(boxes: list[tuple[str, list[float]]], order: list[in
         run = out[i:j]
         rest = [k for k in out if k not in heads]
         mine = {h: [k for k in rest if under(h, k)] for h in run}
+        while containers and len(run) > 2 and not mine[run[0]] and edges(run[0])[3] >= edges(run[1])[1] - 1.0:
+            run = run[1:]                               # the columns' section title: above them, nothing of its own
+            i += 1
         shared = {k for h in run for k in mine[h] if sum(k in mine[g] for g in run) > 1}
         mine = {h: [k for k in mine[h] if k not in shared] for h in run}
         if not all(mine.values()):
@@ -1272,6 +1282,69 @@ def _heads_over_their_items(boxes: list[tuple[str, list[float]]], order: list[in
     return out
 
 
+def _lists_by_column(doc) -> int:
+    """A top-level list that Docling read as ONE list although its items stand in two columns of the page - the items
+    of the left column, then those of the right one - cut into one list a column, in place and in the same order, so
+    each can go under its own column's title (_columns_under_their_heads, which calls this first). The cut is where an
+    item, on the page of the one before it, starts HIGHER than that one ends and shares nothing of the width of the
+    items since the last cut. Measured 2026-12-29 on a CV (Cortex register #937): four certificates of the left column
+    and six of the right one were one list of ten, so the six had no title of their own to go under. Returns how many
+    lists were cut."""
+    body = getattr(doc, 'body', None)
+    kids = list(getattr(body, 'children', None) or [])
+    out, cut = [], 0
+    for ref in kids:
+        out.append(ref)
+        try:
+            item = ref.resolve(doc)
+        except Exception:  # noqa: BLE001 - an item that cannot be read keeps its place
+            continue
+        if str(getattr(getattr(item, 'label', None), 'value', getattr(item, 'label', ''))) != 'list':
+            continue
+        children = list(getattr(item, 'children', None) or [])
+        parts: list[list] = [[]]
+        span = prev = None                              # the current part's (left, right); the item before's (page, bottom)
+        for child in children:
+            try:
+                page, box = _first_prov(child.resolve(doc))
+            except Exception:  # noqa: BLE001
+                page, box = None, None
+            if page is None or box is None:
+                parts[-1].append(child)
+                continue
+            left, right, top, bottom = min(box[0], box[2]), max(box[0], box[2]), max(box[1], box[3]), min(box[1], box[3])
+            if span is not None and prev is not None and prev[0] == page and top > prev[1] \
+                    and min(span[1], right) - max(span[0], left) <= 0:
+                parts.append([])
+                span = None
+            parts[-1].append(child)
+            span = (left, right) if span is None else (min(span[0], left), max(span[1], right))
+            prev = (page, bottom)
+        if len(parts) < 2:
+            continue
+        try:
+            made = []
+            for part in parts[1:]:
+                group = doc.add_list_group(name=getattr(item, 'name', None), parent=None,
+                                           content_layer=getattr(item, 'content_layer', None))
+                body.children = [r for r in body.children if r.cref != group.self_ref]   # placed below, not at the end
+                for child in part:
+                    node = child.resolve(doc)
+                    node.parent = group.get_ref()
+                    group.children.append(child)
+                made.append(group.get_ref())
+            item.children = list(parts[0])
+        except Exception as e:  # noqa: BLE001 - the list stays whole, as Docling read it
+            logger.warning('a list in two columns could not be cut: %s', e)
+            continue
+        out.extend(made)
+        cut += 1
+    if cut:
+        body.children = out
+        logger.info('lists in two columns cut into one a column: %d', cut)
+    return cut
+
+
 def _columns_under_their_heads(doc) -> int:
     """A page's column titles that Docling read one after another, before the columns, put back over their own columns
     - in the document itself, before anything is chunked, so every passage is under its own title. Docling 2.155.0's
@@ -1284,6 +1357,7 @@ def _columns_under_their_heads(doc) -> int:
     slides get the rule from their own passages (_with_slide_layout). Returns how many pages were put in order."""
     from docling_core.types.doc import DocItemLabel
 
+    _lists_by_column(doc)
     kids = list(getattr(getattr(doc, 'body', None), 'children', None) or [])
     if not kids:
         return 0
@@ -1322,7 +1396,8 @@ def _columns_under_their_heads(doc) -> int:
         run = range(start, end)
         if page is not None and all(entries[k][1] for k in run) and sum(entries[k][2] for k in run) >= 2:
             boxes = [('', entries[k][1]) for k in run]
-            order = _heads_over_their_items(boxes, list(range(len(boxes))), {k - start for k in run if entries[k][2]})
+            order = _heads_over_their_items(boxes, list(range(len(boxes))), {k - start for k in run if entries[k][2]},
+                                            containers=True)
             if order != list(range(len(boxes))):
                 kids[start:end] = [kids[start + k] for k in order]
                 entries[start:end] = [entries[start + k] for k in order]
@@ -1740,7 +1815,16 @@ def _region_words(item, doc) -> dict | None:
     sentence rests on where the page has no text to find it in (a scanned PDF, read by OCR: the whole passage's boxes
     were painted for each of 19 citations - Cortex's register #764): {'text': the item's own text}, and for a table
     {'cells': [(page, x0, y0, x1, y1, text), ...]}, each cell's box in the page's PDF space (origin bottom-left), as
-    the regions' boxes are. None for an item with nothing to say."""
+    the regions' boxes are. None for an item with nothing to say.
+    A chunk's items (`meta.doc_items`) are bare since docling-core 2.109 - label, place and reference, no text and no
+    table: the item itself is read from the document by its reference. Before, every box of every PDF was stored
+    without its words (measured 2026-12-29 on a CV: 1 of 135 items answered, 0 of 105 passages had words; Cortex
+    register #937)."""
+    if not hasattr(item, 'text') and getattr(item, 'data', None) is None:
+        try:
+            item = item.get_ref().resolve(doc)
+        except Exception:  # noqa: BLE001 - an item the document does not hold has nothing to say
+            return None
     data = getattr(item, 'data', None)
     cells = getattr(data, 'table_cells', None)
     if cells is not None:
@@ -1838,6 +1922,56 @@ def _drop_running_headers(doc) -> int:
     if n:
         logger.info('running headers dropped as headings: %d', n)
     return n
+
+
+def _titles_read_as_page_headers(doc) -> int:
+    """A section's title that stands at the top of a page, which Docling reads as that page's header (furniture, so
+    the chunker and the heading rebuild never see it): made a section heading again. Measured 2026-12-29 on a CV
+    (Cortex register #937): "SELECTED PROJECTS" and "PROFESSIONAL EXPERIENCE" open pages 2 and 5 and were page
+    headers, so the passages of pages 2 to 5 sat under the section before them ("SUMMARY > Head of ...").
+    Only a page header that (1) is written once in the document - a running header repeats -, (2) is in capitals and
+    (3) starts at the left edge of a section heading in capitals of the same document: the document sets its section
+    titles that way, and this is one of them. Returns how many were made headings."""
+    from docling_core.types.doc import ContentLayer, DocItemLabel, SectionHeaderItem
+
+    texts = getattr(doc, 'texts', None) or []
+
+    def left(item) -> float | None:
+        _page, box = _first_prov(item)
+        return min(box[0], box[2]) if box else None
+
+    def said(item) -> str:
+        return (getattr(item, 'text', '') or '').strip()
+
+    edges = [x for x in (left(i) for i in texts
+                         if getattr(i, 'label', None) == DocItemLabel.SECTION_HEADER
+                         and getattr(i, 'content_layer', None) != ContentLayer.FURNITURE and said(i).isupper())
+             if x is not None]
+    if not edges:
+        return 0
+    headers = [k for k, i in enumerate(texts) if getattr(i, 'label', None) == DocItemLabel.PAGE_HEADER
+               and getattr(i, 'content_layer', None) == ContentLayer.FURNITURE]
+    times: dict[str, int] = {}
+    for k in headers:
+        times[said(texts[k])] = times.get(said(texts[k]), 0) + 1
+    made = 0
+    for k in headers:
+        item = texts[k]
+        x = left(item)
+        if not said(item).isupper() or times[said(item)] != 1 or x is None or not any(abs(x - e) <= 2.0 for e in edges):
+            continue
+        try:
+            texts[k] = SectionHeaderItem(
+                self_ref=item.self_ref, parent=item.parent, children=item.children, content_layer=ContentLayer.BODY,
+                prov=item.prov, orig=item.orig, text=item.text, level=1,
+                formatting=getattr(item, 'formatting', None), hyperlink=getattr(item, 'hyperlink', None))
+        except Exception as e:  # noqa: BLE001 - it stays the page's header, as Docling read it
+            logger.warning('a page header could not be made a heading: %s', e)
+            continue
+        made += 1
+    if made:
+        logger.info('section titles read as page headers, made headings: %d', made)
+    return made
 
 
 SIDEWAYS = 3.0             # a heading's box this many times taller than wide is text written up the page's margin
@@ -2361,6 +2495,7 @@ def _split_bullet_chunks(chunks: list[MdChunk], tokenizer, doc=None,
                             'page_no': int(page),
                             'bbox': [float(v) for v in bb.as_tuple()],
                             'role': 'heading',
+                            'text': ' '.join(text.split()),
                         }
                         break
                     except Exception:
@@ -2378,7 +2513,8 @@ def _split_bullet_chunks(chunks: list[MdChunk], tokenizer, doc=None,
                 continue
             try:
                 regions.append({'page_no': int(page),
-                                'bbox': [float(v) for v in bb.as_tuple()]})
+                                'bbox': [float(v) for v in bb.as_tuple()],
+                                'text': ' '.join(text.split())})   # what stands in the box (_region_words)
             except Exception:
                 continue
         if not regions:
