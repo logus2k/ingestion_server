@@ -69,6 +69,8 @@ services:
       # ...and its custom layer (origin/source_path/title on every chunk), owned by
       # Cortex and referenced by name (`cortex_kb`), per the custom-layers pattern.
       - ${HOME}/env/assets/cortex/cortex/kbase/ingest_layer/cortex_kb.py:/data/layers/cortex_kb.py:ro
+      # (how that layer keeps a passage's boxes; without it they are kept in this server's own form)
+      - ${HOME}/env/assets/cortex/cortex/kbase/ingest_layer/_boxes.py:/data/layers/_boxes.py:ro
     ports:
       - "127.0.0.1:8700:8700"
     networks:

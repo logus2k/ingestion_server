@@ -33,9 +33,9 @@ class Settings:
     # ── vectors ───────────────────────────────────────────────────────
     embed_url: str = os.environ.get("EMBED_URL", "http://embeddings-server:8600").rstrip("/")
     embed_batch: int = _int("EMBED_BATCH", 32)
-    embed_dims: int = _int("EMBED_DIMS", 1024)
-    # bge-m3's lexical vocabulary — the LSM_SPARSE_VECTOR index dimension.
-    sparse_dims: int = _int("SPARSE_DIMS", 250002)
+    # Named in every request; its vectors are stored in the field `nemotron`.
+    embed_model: str = os.environ.get("EMBED_MODEL", "Nemotron-3-Embed-1B-BF16")
+    embed_dims: int = _int("EMBED_DIMS", 2048)
 
     # ── the LLM ───────────────────────────────────────────────────────
     agent_server_url: str = os.environ.get("AGENT_SERVER_URL", "http://agent_server:7701").rstrip("/")

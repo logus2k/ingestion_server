@@ -86,41 +86,37 @@ class Arcade:
 
 # ── embeddings-server ─────────────────────────────────────────────────
 class Embedder:
-    """bge-m3 dense (1024) + sparse (lexical). Sparse comes back as
-    {indices, weights} — already the shape LSM_SPARSE_VECTOR wants."""
+    """The vectors of settings.embed_model for texts to store (not for questions): one a text, in input order."""
 
     def __init__(self, client: httpx.AsyncClient | None = None) -> None:
         self._c = client or httpx.AsyncClient(timeout=300.0)
 
-    async def embed(self, texts: list[str], dense: bool = True,
-                    sparse: bool = False) -> tuple[list[list[float]], list[dict]]:
+    async def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
-            return [], []
+            return []
         r = await self._c.post(f"{settings.embed_url}/embed",
-                               json={"texts": texts, "dense": dense, "sparse": sparse})
+                               json={"texts": texts, "dense": True, "sparse": False,
+                                     "dense_model": settings.embed_model, "query": False})
         if r.status_code >= 400:
             raise IngestError(f"embeddings-server HTTP {r.status_code}: {r.text[:300]}")
         d = r.json()
-        return (d.get("vectors") or []), (d.get("sparse") or [])
+        if d.get("dense_model") != settings.embed_model:
+            raise IngestError(f"asked for {settings.embed_model} vectors, got {d.get('dense_model')}")
+        return d.get("vectors") or []
 
-    async def embed_batched(self, texts: list[str], dense: bool = True,
-                            sparse: bool = False,
-                            on_progress=None) -> tuple[list[list[float]], list[dict]]:
+    async def embed_batched(self, texts: list[str], on_progress=None) -> list[list[float]]:
         """Batched so one oversized text cannot fail the whole document.
 
         noted embedded a document's chunks in ONE atomic call, so a single bad
         chunk cost every vector for that document — and the failure was swallowed
         into `out['rag'] = {'error': ...}` where nobody saw it.
         """
-        dv: list[list[float]] = []
-        sv: list[dict] = []
+        out: list[list[float]] = []
         for i in range(0, len(texts), settings.embed_batch):
-            d, s = await self.embed(texts[i:i + settings.embed_batch], dense=dense, sparse=sparse)
-            dv.extend(d)
-            sv.extend(s)
+            out.extend(await self.embed(texts[i:i + settings.embed_batch]))
             if on_progress:
                 on_progress(min(i + settings.embed_batch, len(texts)), len(texts))
-        return dv, sv
+        return out
 
     async def aclose(self) -> None:
         await self._c.aclose()

@@ -81,7 +81,7 @@ class Pipeline:
                                  "relations": relations or []})
         return self
 
-    def derived(self, threshold: float = 0.75) -> "Pipeline":
+    def derived(self, threshold: float = 0.72) -> "Pipeline":
         """Embeddings + graph maths. No inference, no LLM."""
         self._d["steps"].append({"tier": "derived", "relations": ["SIMILAR_TO"],
                                  "threshold": threshold})

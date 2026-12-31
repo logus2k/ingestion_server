@@ -126,7 +126,7 @@ class Step(BaseModel):
     entities: list[str] = Field(default_factory=list)
     relations: list[str] = Field(default_factory=list)
     # derived only
-    threshold: float = 0.75
+    threshold: float = 0.72
     # custom only
     config: dict[str, Any] = Field(default_factory=dict)
 
@@ -159,10 +159,14 @@ class Pipeline(BaseModel):
     # (e.g. "Deep Learning" as both a technique and a field), so this is opt-in
     # per pipeline where dual-typing is judged noise rather than signal.
     merge_cross_type: bool = False
-    # False: the passages are stored without vectors (no `embedding`, `sidx`, `swt`) and the embeddings service is not
-    # asked for them - the caller writes its own (Cortex's second dense model, kbase/vectors.py). Layers that embed
+    # False: the passages are stored without vectors (no `nemotron`) and the embeddings service is not
+    # asked for them - the caller writes its own (Cortex, kbase/vectors.py). Layers that embed
     # entities (`derived`) still do.
     vectors: bool = True
+    # False: no `Entity` for the document and for each passage (markdown_doc, markdown_chunk, chunked_into). They repeat
+    # the passage's text and boxes, and only an `llm` step's `mentions` edges start from them: a caller that reads its
+    # passages from Chunk alone (Cortex) stored everything twice (Cortex register #965, 2026-12-31).
+    passage_entities: bool = True
 
     def validate_semantics(self) -> list[str]:
         """Cross-field rules the schema can't express. Human-aimed strings;
@@ -191,6 +195,8 @@ class Pipeline(BaseModel):
         for field in self.index:
             if field not in known:
                 errors.append(f"index.{field}: not a declared entity type — nothing would populate it")
+        if not self.passage_entities and any(s.tier == Tier.llm for s in self.steps):
+            errors.append("passage_entities: false with an `llm` step: its `mentions` edges start from the passages' entities")
         if not self.steps:
             errors.append("pipeline has no steps: it would only write chunks")
         return errors

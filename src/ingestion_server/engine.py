@@ -157,7 +157,8 @@ class Engine:
         await self._event(run, "ingestion.progress",
                           {"document": name, "change": doc.change.value})
 
-        await ensure_schema(db)
+        await ensure_schema(db, vectors=run.pipeline.vectors,
+                            entity_vectors=any(st.tier == Tier.derived for st in run.pipeline.steps))
 
         # A delete is a removal, not a pipeline run.
         if doc.change == Change.deleted:
@@ -196,14 +197,14 @@ class Engine:
 
         # ── embed ─────────────────────────────────────────────────────
         t0 = time.time()
-        dense, sparse = (await emb.embed_batched([c.text for c in chunks], dense=True, sparse=True)
-                         if run.pipeline.vectors else ([], []))
-        if run.pipeline.vectors and (len(dense) != len(chunks) or len(sparse) != len(chunks)):
-            raise _Suspend(f"embed returned {len(dense)} dense / {len(sparse)} sparse "
-                           f"for {len(chunks)} chunks", fatal=True)
+        # with the section: it is often the only place that says what a passage is about
+        vectors = (await emb.embed_batched([f"{c.section_path}\n{c.text}" if c.section_path else c.text
+                                            for c in chunks]) if run.pipeline.vectors else [])
+        if run.pipeline.vectors and len(vectors) != len(chunks):
+            raise _Suspend(f"embed returned {len(vectors)} vectors for {len(chunks)} chunks", fatal=True)
         report.layers.append(LayerReport(
             name="embed", state="completed", seconds=round(time.time() - t0, 1),
-            digest={"vectors": len(dense), "sparse": len(sparse)}))
+            digest={"vectors": len(vectors)}))
         self.store.save(run)
 
         # ── layers (staged: nothing is written yet) ───────────────────
@@ -276,7 +277,7 @@ class Engine:
         self._check_cancel(run)
         t0 = time.time()
         report.committed = await self._commit(db, run.pipeline, name, doc.path,
-                                              chunks, dense, sparse, entities,
+                                              chunks, vectors, entities,
                                               relations, chunk_props)
         report.layers.append(LayerReport(
             name="commit", state="completed", seconds=round(time.time() - t0, 1),
@@ -284,7 +285,7 @@ class Engine:
 
     # ── persistence ───────────────────────────────────────────────────
     async def _commit(self, db: Arcade, pipeline: Pipeline, name: str, path: str,
-                      chunks: list[Chunk], dense, sparse,
+                      chunks: list[Chunk], vectors,
                       entities: dict[str, Entity], relations: list[Relation],
                       chunk_props: dict[int, dict]) -> dict[str, int]:
         """Replace this document wholesale. Runs AFTER every expensive, failure-prone
@@ -301,21 +302,19 @@ class Engine:
                 "page_no": int(c.page_no) if c.page_no is not None else None,
                 "regions_json": json.dumps(c.regions or [], ensure_ascii=False),
                 "cite_hex": hexid,
-                **({"embedding": [float(x) for x in dense[i]],
-                    "sidx": [int(x) for x in (sparse[i].get("indices") or [])],
-                    "swt": [float(x) for x in (sparse[i].get("weights") or [])]} if pipeline.vectors else {}),
+                **({"nemotron": [float(x) for x in vectors[i]]} if pipeline.vectors else {}),
             }
             row.update(chunk_props.get(c.index, {}))
             rows.append(row)
         await _insert(db, "Chunk", rows)
 
         doc_id = f"markdown_doc:{name}"
-        ents = [{"id": doc_id, "label": name, "type": "markdown_doc",
+        ents = [] if not pipeline.passage_entities else [{"id": doc_id, "label": name, "type": "markdown_doc",
                  "project_ids": [pipeline.corpus.target_db],
                  "properties_json": json.dumps({"path": name, "chunk_count": len(chunks)},
                                                ensure_ascii=False)}]
         edges = []
-        for c in chunks:
+        for c in chunks if pipeline.passage_entities else []:
             cid = f"markdown_chunk:{chunk_hex(name, c.index)}"
             ents.append({
                 "id": cid, "label": f"{name}#{c.index}", "type": "markdown_chunk",
@@ -336,7 +335,7 @@ class Engine:
                        {"description": e.description, "confidence": e.confidence},
                        ensure_ascii=False)}
             if e.embedding:
-                row["embedding"] = [float(x) for x in e.embedding]
+                row["nemotron"] = [float(x) for x in e.embedding]
             ents.append(row)
         await _upsert_entities(db, ents)
 
@@ -512,7 +511,7 @@ async def _upsert_entities(db: Arcade, rows: list[dict]) -> None:
     `UPDATE ... UPSERT WHERE id = :id` creates or updates. Verified: the same id
     twice leaves exactly one row.
     """
-    props = ("id", "label", "type", "properties_json", "project_ids", "embedding")
+    props = ("id", "label", "type", "properties_json", "project_ids", "nemotron")
     for i in range(0, len(rows), settings.write_batch):
         grp = rows[i:i + settings.write_batch]
         stmts, params = [], {}
@@ -543,15 +542,14 @@ async def _edges(db: Arcade, edges: list[dict]) -> None:
         await db.script(stmts, params)
 
 
-async def ensure_schema(db: Arcade) -> None:
-    """Idempotent. Index order matters: LSM_SPARSE_VECTOR does NOT backfill
-    pre-existing rows (unlike LSM_VECTOR), so it must exist before any insert."""
+async def ensure_schema(db: Arcade, vectors: bool = True, entity_vectors: bool = True) -> None:
+    """Idempotent. The indexes a search needs are made only for a pipeline that writes the vectors: a caller that
+    writes its own (Cortex) has its own indexes, and until 2026-12-31 got empty extra ones on every domain."""
     await db.command("CREATE VERTEX TYPE Chunk IF NOT EXISTS")
     for p, t in [("chunk_id", "STRING"), ("text", "STRING"), ("source_path", "STRING"),
                  ("section_path", "STRING"), ("page_no", "INTEGER"),
                  ("regions_json", "STRING"), ("cite_hex", "STRING"),
-                 ("embedding", "ARRAY_OF_FLOATS"), ("sidx", "ARRAY_OF_INTEGERS"),
-                 ("swt", "ARRAY_OF_FLOATS")]:
+                 *([("nemotron", "ARRAY_OF_FLOATS (EXTERNAL true)")] if vectors else [])]:   # kept outside the record
         await db.command(f"CREATE PROPERTY Chunk.{p} IF NOT EXISTS {t}")
     await db.command("CREATE INDEX IF NOT EXISTS ON Chunk (chunk_id) NOTUNIQUE")
     await db.command("CREATE INDEX IF NOT EXISTS ON Chunk (cite_hex) NOTUNIQUE")
@@ -560,7 +558,7 @@ async def ensure_schema(db: Arcade) -> None:
     await db.command("CREATE VERTEX TYPE Entity IF NOT EXISTS")
     for p, t in [("id", "STRING"), ("label", "STRING"), ("type", "STRING"),
                  ("properties_json", "STRING"), ("project_ids", "LIST"),
-                 ("embedding", "ARRAY_OF_FLOATS")]:
+                 *([("nemotron", "ARRAY_OF_FLOATS (EXTERNAL true)")] if entity_vectors else [])]:
         await db.command(f"CREATE PROPERTY Entity.{p} IF NOT EXISTS {t}")
     await db.command("CREATE INDEX IF NOT EXISTS ON Entity (id) UNIQUE")
     await db.command("CREATE INDEX IF NOT EXISTS ON Entity (type) NOTUNIQUE")
@@ -577,13 +575,13 @@ async def ensure_schema(db: Arcade) -> None:
         have = {r.get("name") for r in await db.query("SELECT name FROM schema:indexes")}
     except Exception:
         have = set()
-    for name, ddl in (("Chunk[sidx,swt]", f'CREATE INDEX ON Chunk (sidx, swt) LSM_SPARSE_VECTOR '
-                                          f'METADATA {{"dimensions":{settings.sparse_dims},"modifier":"IDF"}}'),
-                      ("Chunk[embedding]", f'CREATE INDEX ON Chunk (embedding) LSM_VECTOR '
-                                           f'METADATA {{"dimensions":{settings.embed_dims},"similarity":"COSINE"}}'),
-                      ("Entity[embedding]", f'CREATE INDEX ON Entity (embedding) LSM_VECTOR '
-                                            f'METADATA {{"dimensions":{settings.embed_dims},"similarity":"COSINE"}}')):
-        if name in have:
+    for name, ddl in (("Chunk[source_path,section_path,text]",
+                       "CREATE INDEX ON Chunk (source_path, section_path, text) FULL_TEXT"),
+                      ("Chunk[nemotron]", f'CREATE INDEX ON Chunk (nemotron) LSM_VECTOR '
+                                          f'METADATA {{"dimensions":{settings.embed_dims},"similarity":"COSINE"}}'),
+                      ("Entity[nemotron]", f'CREATE INDEX ON Entity (nemotron) LSM_VECTOR '
+                                           f'METADATA {{"dimensions":{settings.embed_dims},"similarity":"COSINE"}}')):
+        if name in have or not (entity_vectors if name.startswith("Entity") else vectors):
             continue
         try:
             await db.command(ddl)
